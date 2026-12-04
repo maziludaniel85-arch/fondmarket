@@ -34,8 +34,10 @@ Aceeași pagină din `b2b/` funcționează în două moduri:
 | Date firmă | preluare din ANAF după CUI (serviciul public de verificare TVA) |
 | Comenzi | prețurile se calculează pe server; ordin de plată cu proformă pe email; administratorul marchează încasarea |
 | Furnizori | administratorul îi înregistrează pe categorii; primesc email de bun venit |
-| Cereri de ofertă | pleacă pe email doar pentru dosarele plătite; furnizorul răspunde dintr-un link (`/oferta/<token>`), fără cont, cu preț și PDF |
-| Ofertele primite | beneficiarul le vede cu ora trimiterii, deschiderii și răspunsului (jurnalul de transmitere) și alege câștigătoarea |
+| Cereri de ofertă | câte un echipament pe cerere (schiță → trimitere); pleacă pe email doar după plata pachetului; furnizori sugerați după categorie și județ, plus invitați prin email |
+| Furnizori | cont gratuit (categorii, județ, fișe de produs); văd cererile vizibile, răspund cu ofertă structurată; ofertele sunt blocate după termen; invitații din email răspund fără cont (`/oferta/<token>`) |
+| Comparare | model, preț, TVA, transport, montaj, termen, garanție, valabilitate; specificațiile verificate față de minimul cerut; încadrarea în buget separat |
+| Dosar | PDF cu cererea, jurnalul de transmitere, tabelul comparativ, procesul-verbal și declarația; PV-ul semnat și contractul se încarcă înapoi |
 
 Plata cu cardul nu e încă legată la un procesator (Netopia, Stripe etc.). Până atunci apare ca „în curând”.
 

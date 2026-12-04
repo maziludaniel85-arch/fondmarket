@@ -10,7 +10,6 @@ const jwt = require('jsonwebtoken');
 const db = require('./db');
 const mail = require('./mail');
 const ai = require('./ai');
-const supplierPage = require('./supplier-page');
 
 const PORT = Number(process.env.PORT || 3000);
 const SECRET = process.env.JWT_SECRET;
@@ -58,16 +57,27 @@ app.get('/api/health', (_req, res) => res.json({ ok: true, ai: !!process.env.ANT
 const authLimiter = rateLimit({ windowMs: 15 * 60e3, limit: 30, standardHeaders: true, legacyHeaders: false });
 
 app.post('/api/auth/register', authLimiter, wrap(async (req, res) => {
-  const { email, password, name, firm } = req.body || {};
+  const { email, password, name, firm, role, cats, county } = req.body || {};
   if (!emailOk(email)) throw bad(400, 'Introdu o adresă de email validă.');
   if (String(password || '').length < 8) throw bad(400, 'Parola trebuie să aibă cel puțin 8 caractere.');
-  if (await db.one('SELECT id FROM users WHERE email = ?', [email.toLowerCase()])) throw bad(409, 'Există deja un cont cu acest email. Intră în cont.');
-  const r = await db.run('INSERT INTO users (email, pass, role, name) VALUES (?, ?, ?, ?)', [email.toLowerCase(), await bcrypt.hash(password, 10), 'beneficiar', String(name || '').slice(0, 190)]);
+  const e = email.toLowerCase();
+  if (await db.one('SELECT id FROM users WHERE email = ?', [e])) throw bad(409, 'Există deja un cont cu acest email. Intră în cont.');
   const f = firm || {};
+  const isSup = role === 'furnizor';
+  if (isSup) {
+    if (String(f.name || '').trim().length < 3) throw bad(400, 'Scrie denumirea firmei.');
+    if (!Array.isArray(cats) || !cats.filter(c => ai.CATS.includes(c)).length) throw bad(400, 'Alege cel puțin o categorie de echipamente.');
+  }
+  const r = await db.run('INSERT INTO users (email, pass, role, name) VALUES (?, ?, ?, ?)', [e, await bcrypt.hash(password, 10), isSup ? 'furnizor' : 'beneficiar', String(name || '').slice(0, 190)]);
   await db.run('INSERT INTO firms (user_id, cui, name, addr, reg, email, person, project) VALUES (?,?,?,?,?,?,?,?)',
-    [r.insertId, String(f.cui || '').slice(0, 20), String(f.name || '').slice(0, 190), '', '', email.toLowerCase(), String(name || '').slice(0, 190), String(f.project || '').slice(0, 255)]);
-  const user = { id: r.insertId, role: 'beneficiar' };
-  setSession(res, user);
+    [r.insertId, String(f.cui || '').slice(0, 20), String(f.name || '').slice(0, 190), '', '', e, String(name || '').slice(0, 190), String(f.project || '').slice(0, 255)]);
+  if (isSup) {
+    const cl = cats.filter(c => ai.CATS.includes(c));
+    const ex = await db.one('SELECT id, cats FROM suppliers WHERE email = ? AND user_id IS NULL', [e]);
+    if (ex) await db.run("UPDATE suppliers SET user_id = ?, name = ?, cui = ?, county = ?, cats = ?, status = 'activ', invited_by = NULL WHERE id = ?", [r.insertId, String(f.name).trim().slice(0, 190), String(f.cui || '').slice(0, 20), String(county || '').slice(0, 40), JSON.stringify([...new Set([...(db.json(ex.cats) || []), ...cl])]), ex.id]);
+    else await db.run("INSERT INTO suppliers (name, cui, email, cats, status, user_id, county) VALUES (?,?,?,?,'activ',?,?)", [String(f.name).trim().slice(0, 190), String(f.cui || '').slice(0, 20), e, JSON.stringify(cl), r.insertId, String(county || '').slice(0, 40)]);
+  }
+  setSession(res, { id: r.insertId, role: isSup ? 'furnizor' : 'beneficiar' });
   res.json({ ok: true });
 }));
 
@@ -86,7 +96,8 @@ app.get('/api/me', wrap(async (req, res) => {
   const u = await db.one('SELECT id, email, role, name FROM users WHERE id = ?', [req.user.id]);
   if (!u) { res.clearCookie('fm'); return res.json({ user: null }); }
   const firm = await db.one('SELECT cui, name, addr, reg, email, person, project FROM firms WHERE user_id = ?', [u.id]);
-  res.json({ user: u, firm });
+  const sup = u.role === 'furnizor' ? await db.one('SELECT id, name, cui, county, cats FROM suppliers WHERE user_id = ?', [u.id]) : null;
+  res.json({ user: u, firm, supplier: sup ? { ...sup, cats: db.json(sup.cats) || [] } : null });
 }));
 
 app.put('/api/firm', needUser, wrap(async (req, res) => {
@@ -226,87 +237,8 @@ app.post('/api/suppliers', needAdmin, wrap(async (req, res) => {
   res.json({ supplier: mapSup(await db.one('SELECT * FROM suppliers WHERE id = ?', [r.insertId])) });
 }));
 
-/* ---------- cereri de ofertă ---------- */
-app.post('/api/rfqs', needUser, wrap(async (req, res) => {
-  const { title, items = [], supplierIds = [], deadlineDays = 7, lot = '' } = req.body || {};
-  if (!items.length) throw bad(400, 'Cererea nu are echipamente.');
-  const isAdmin = req.user.role === 'admin';
-  if (!isAdmin) {
-    const paid = await db.one(`SELECT no FROM orders WHERE user_id = ? AND status = 'plătită' AND (pkg_key = 'proiect' OR lot = ?) LIMIT 1`, [req.user.id, String(lot)]);
-    if (!paid) throw bad(402, 'Dosarul nu e plătit încă. Alege și plătește un pachet ca să trimiți cererile.');
-  }
-  const sups = supplierIds.length ? await db.all("SELECT * FROM suppliers WHERE id IN (?) AND status <> 'inactiv'", [supplierIds.slice(0, 10)]) : [];
-  if (sups.length < 1) throw bad(400, 'Alege furnizorii cărora le trimiți cererea.');
-  const firm = await db.one('SELECT * FROM firms WHERE user_id = ?', [req.user.id]);
-  const deadline = new Date(Date.now() + Math.min(30, Math.max(3, Number(deadlineDays) || 7)) * 864e5);
-  const r = await db.run('INSERT INTO rfqs (user_id, title, items, deadline) VALUES (?,?,?,?)', [req.user.id, String(title || 'Cerere de ofertă').slice(0, 255), JSON.stringify(items.slice(0, 60)), deadline.toISOString().slice(0, 10)]);
-  const list = items.map(it => `<li><b>${mail.esc(it.name)}</b> × ${Number(it.qty) || 1}${(it.specs || []).length ? `<br><span style="color:#475569">Minim: ${mail.esc(it.specs.map(specTxt).join('; '))}</span>` : ''}</li>`).join('');
-  const sends = [];
-  for (const s of sups) {
-    const token = crypto.randomBytes(16).toString('hex');
-    await db.run('INSERT INTO rfq_sends (token, rfq_id, supplier_id) VALUES (?,?,?)', [token, r.insertId, s.id]);
-    const link = `${PUBLIC_URL}/oferta/${token}`;
-    sends.push({ supplier: s.name, token, sent_at: new Date().toISOString() });
-    mail.send({
-      to: s.email,
-      replyTo: firm && firm.email ? firm.email : undefined,
-      subject: `Cerere de ofertă: ${title || 'echipamente'} (${firm ? firm.name : 'beneficiar Start-Up Nation'})`,
-      html: mail.layout('Cerere de ofertă', `<p>Bună ziua,</p><p><b>${mail.esc(firm ? firm.name : 'Un beneficiar')}</b>, beneficiar Start-Up Nation, vă roagă să transmiteți o ofertă de preț pentru:</p><ul>${list}</ul><p>Ofertele care nu îndeplinesc specificațiile minime nu vor fi luate în considerare. Termen de răspuns: <b>${deadline.toLocaleDateString('ro-RO')}</b>.</p><p><a href="${link}" style="display:inline-block;background:#1e3a8a;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none">Trimite oferta</a></p>`),
-    }).catch(e => console.error('[mail]', e.message));
-  }
-  res.json({ rfq: { id: r.insertId, deadline: deadline.toISOString().slice(0, 10), sends } });
-}));
-
-app.get('/api/rfqs', needUser, wrap(async (req, res) => {
-  const where = req.user.role === 'admin' ? '1=1' : 'r.user_id = ?';
-  const rows = await db.all(`SELECT r.id, r.title, r.items, r.deadline, r.created_at, s.name AS supplier, x.token, x.sent_at, x.opened_at, x.answered_at, x.price, x.note, x.file_name
-    FROM rfqs r JOIN rfq_sends x ON x.rfq_id = r.id JOIN suppliers s ON s.id = x.supplier_id WHERE ${where} ORDER BY r.created_at DESC`, [req.user.id]);
-  const by = {};
-  for (const row of rows) {
-    by[row.id] = by[row.id] || { id: row.id, title: row.title, items: db.json(row.items), deadline: row.deadline, created_at: row.created_at, sends: [] };
-    by[row.id].sends.push({ supplier: row.supplier, token: row.token, sent_at: row.sent_at, opened_at: row.opened_at, answered_at: row.answered_at, price: row.price == null ? null : Number(row.price), note: row.note, file_name: row.file_name });
-  }
-  res.json({ rfqs: Object.values(by) });
-}));
-
-app.get('/api/rfqs/file/:token', needUser, wrap(async (req, res) => {
-  const x = await db.one('SELECT x.file, x.file_name, r.user_id FROM rfq_sends x JOIN rfqs r ON r.id = x.rfq_id WHERE x.token = ?', [req.params.token]);
-  if (!x || !x.file || (req.user.role !== 'admin' && x.user_id !== req.user.id)) throw bad(404, 'Fișierul nu există.');
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(x.file_name || 'oferta.pdf')}"`);
-  res.send(x.file);
-}));
-
-/* ---------- pagina furnizorului (fără cont) ---------- */
-async function sendByToken(token) {
-  return db.one(`SELECT x.*, r.title, r.items, r.deadline, s.name AS supplier, f.name AS firm, f.email AS femail
-    FROM rfq_sends x JOIN rfqs r ON r.id = x.rfq_id JOIN suppliers s ON s.id = x.supplier_id LEFT JOIN firms f ON f.user_id = r.user_id WHERE x.token = ?`, [token]);
-}
-app.get('/oferta/:token', wrap(async (req, res) => {
-  if (!/^[a-f0-9]{32}$/.test(req.params.token)) return res.status(404).send(supplierPage.notFound());
-  const x = await sendByToken(req.params.token);
-  if (!x) return res.status(404).send(supplierPage.notFound());
-  if (!x.opened_at) await db.run('UPDATE rfq_sends SET opened_at = NOW() WHERE token = ?', [x.token]);
-  await db.run("UPDATE suppliers SET status = 'activ' WHERE id = ? AND status = 'invitat'", [x.supplier_id]);
-  res.send(supplierPage.render({ ...x, items: db.json(x.items) }));
-}));
-const offerLimiter = rateLimit({ windowMs: 15 * 60e3, limit: 20 });
-app.post('/api/oferta/:token', offerLimiter, wrap(async (req, res) => {
-  const x = await sendByToken(req.params.token);
-  if (!x) throw bad(404, 'Linkul nu mai e valid.');
-  const price = Number(String(req.body.price || '').replace(/\./g, '').replace(',', '.'));
-  if (!(price > 0)) throw bad(400, 'Introdu prețul total fără TVA.');
-  let file = null; let fileName = null;
-  if (req.body.fileBase64) {
-    file = Buffer.from(String(req.body.fileBase64), 'base64');
-    if (file.length > 15e6) throw bad(413, 'Fișierul e prea mare (maximum 15 MB).');
-    if (file.slice(0, 4).toString() !== '%PDF') throw bad(400, 'Încarcă oferta ca PDF.');
-    fileName = String(req.body.fileName || 'oferta.pdf').slice(0, 190);
-  }
-  await db.run('UPDATE rfq_sends SET answered_at = NOW(), price = ?, note = ?, file = COALESCE(?, file), file_name = COALESCE(?, file_name) WHERE token = ?', [price, String(req.body.note || '').slice(0, 4000), file, fileName, x.token]);
-  if (x.femail) mail.send({ to: x.femail, subject: `Ofertă nouă: ${x.supplier}`, html: mail.layout('Ai primit o ofertă', `<p><b>${mail.esc(x.supplier)}</b> a răspuns la cererea „${mail.esc(x.title)}”: <b>${price.toLocaleString('ro-RO')} lei</b> fără TVA.</p><p>Vezi oferta și comparația cu oferta de la depunere în <a href="${PUBLIC_URL}/">FondMarket</a>.</p>`) }).catch(e => console.error('[mail]', e.message));
-  res.json({ ok: true });
-}));
+/* ---------- cereri de ofertă, oferte, furnizori, dosar ---------- */
+require('./requests')(app, { wrap, bad, needUser, prices, PUBLIC_URL });
 
 /* ---------- aplicația ---------- */
 const B2B = process.env.STATIC_DIR || path.join(__dirname, '..', 'b2b');

@@ -102,8 +102,82 @@ const DEFAULT_PRICES = {
   vat: 0.21,
 };
 
+// Tabele noi (cereri pe un singur echipament, oferte structurate, fișe de produs).
+const SCHEMA2 = [
+  `CREATE TABLE IF NOT EXISTS offers (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    rfq_id INT NOT NULL,
+    supplier_id INT NULL,
+    supplier_name VARCHAR(190) NOT NULL,
+    source ENUM('platforma','link','email') NOT NULL,
+    brand VARCHAR(120) NOT NULL DEFAULT '',
+    model VARCHAR(160) NOT NULL DEFAULT '',
+    specs JSON NOT NULL,
+    price DECIMAL(12,2) NOT NULL,
+    vat_rate DECIMAL(5,2) NOT NULL DEFAULT 21,
+    transport DECIMAL(12,2) NOT NULL DEFAULT 0,
+    install DECIMAL(12,2) NOT NULL DEFAULT 0,
+    install_included TINYINT NOT NULL DEFAULT 0,
+    delivery_days INT NULL,
+    warranty_months INT NULL,
+    validity_days INT NULL,
+    note TEXT NULL,
+    file MEDIUMBLOB NULL,
+    file_name VARCHAR(190) NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (rfq_id) REFERENCES rfqs(id) ON DELETE CASCADE
+  ) CHARSET=utf8mb4`,
+  `CREATE TABLE IF NOT EXISTS supplier_products (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    supplier_id INT NOT NULL,
+    cat VARCHAR(40) NOT NULL DEFAULT '',
+    name VARCHAR(190) NOT NULL,
+    brand VARCHAR(120) NOT NULL DEFAULT '',
+    model VARCHAR(160) NOT NULL DEFAULT '',
+    specs JSON NOT NULL,
+    price DECIMAL(12,2) NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE CASCADE
+  ) CHARSET=utf8mb4`,
+];
+
+// Coloane adăugate peste schema inițială; se adaugă doar dacă lipsesc (merge pe MySQL și MariaDB).
+const COLUMNS = [
+  ['suppliers', 'user_id', 'INT NULL'],
+  ['suppliers', 'county', "VARCHAR(40) NOT NULL DEFAULT ''"],
+  ['suppliers', 'invited_by', 'INT NULL'],
+  ['rfqs', 'status', "VARCHAR(12) NOT NULL DEFAULT 'sent'"],
+  ['rfqs', 'cat', "VARCHAR(40) NOT NULL DEFAULT ''"],
+  ['rfqs', 'qty', 'INT NOT NULL DEFAULT 1'],
+  ['rfqs', 'county', "VARCHAR(40) NOT NULL DEFAULT ''"],
+  ['rfqs', 'city', "VARCHAR(80) NOT NULL DEFAULT ''"],
+  ['rfqs', 'delivery', "VARCHAR(60) NOT NULL DEFAULT ''"],
+  ['rfqs', 'budget', 'DECIMAL(12,2) NULL'],
+  ['rfqs', 'specs', 'JSON NULL'],
+  ['rfqs', 'note', 'TEXT NULL'],
+  ['rfqs', 'visible', 'TINYINT NOT NULL DEFAULT 1'],
+  ['rfqs', 'sent_at', 'DATETIME NULL'],
+  ['rfqs', 'chosen_offer', 'INT NULL'],
+  ['rfqs', 'pv_file', 'MEDIUMBLOB NULL'],
+  ['rfqs', 'pv_name', 'VARCHAR(190) NULL'],
+  ['rfqs', 'pv_at', 'DATETIME NULL'],
+  ['rfqs', 'contract_file', 'MEDIUMBLOB NULL'],
+  ['rfqs', 'contract_name', 'VARCHAR(190) NULL'],
+  ['rfqs', 'contract_at', 'DATETIME NULL'],
+  ['rfqs', 'updated_at', 'DATETIME NULL'],
+  ['rfq_sends', 'offer_id', 'INT NULL'],
+];
+
+async function addColumn(table, col, def) {
+  const [r] = await pool.query('SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?', [table, col]);
+  if (!r.length) await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${col}\` ${def}`);
+}
+
 async function migrate() {
   for (const q of SCHEMA) await pool.query(q);
+  await pool.query("ALTER TABLE users MODIFY role ENUM('admin','beneficiar','furnizor') NOT NULL DEFAULT 'beneficiar'");
+  for (const [t, c, d] of COLUMNS) await addColumn(t, c, d);
+  for (const q of SCHEMA2) await pool.query(q);
   await pool.query('INSERT IGNORE INTO settings (k, v) VALUES (?, ?)', ['prices', JSON.stringify(DEFAULT_PRICES)]);
 }
 
